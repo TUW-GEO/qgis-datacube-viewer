@@ -21,7 +21,8 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 
-from qgis.core import QgsMapLayer, QgsRasterLayer
+from qgis.core import QgsMapLayer, QgsProject, QgsRasterLayer
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QObject, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QComboBox,
@@ -112,6 +113,7 @@ class VersionPanel(QGroupBox):
 
         self._worker = StoreWorker(self)
         REF_SWITCHES.switched.connect(self._on_ref_switched)
+        QgsProject.instance().layerWillBeRemoved.connect(self._on_layer_removed)
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -173,6 +175,12 @@ class VersionPanel(QGroupBox):
     # ---------------------------------------------------------------- targeting
     def layer(self) -> QgsRasterLayer | None:
         return self._layer
+
+    def _on_layer_removed(self, layer_id: str) -> None:
+        """Let go of the layer as it goes away: see ``AxisPanel._on_layer_removed``."""
+        layer = self._layer
+        if layer is not None and (sip.isdeleted(layer) or layer.id() == layer_id):
+            self.set_layer(None)
 
     def set_layer(self, layer: QgsMapLayer | None) -> None:
         """Show the versions of ``layer``, or hide when it has none."""
@@ -292,6 +300,8 @@ class VersionPanel(QGroupBox):
 
     def _apply_slider(self) -> None:
         row = self._slider.value()
+        if self._layer is not None and sip.isdeleted(self._layer):
+            self.set_layer(None)
         if self._layer is None or not 0 <= row < len(self._timeline):
             return
         if self._timeline[row].id == self._current_snapshot_id():
@@ -351,3 +361,5 @@ class VersionPanel(QGroupBox):
         self._worker.cancel()
         with contextlib.suppress(TypeError, RuntimeError):
             REF_SWITCHES.switched.disconnect(self._on_ref_switched)
+        with contextlib.suppress(TypeError, RuntimeError):
+            QgsProject.instance().layerWillBeRemoved.disconnect(self._on_layer_removed)

@@ -41,8 +41,9 @@ import contextlib
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
-from qgis.core import QgsMapLayer, QgsRasterLayer, QgsSettings
+from qgis.core import QgsMapLayer, QgsProject, QgsRasterLayer, QgsSettings
 from qgis.gui import QgsDockWidget
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QApplication,
@@ -470,7 +471,19 @@ class AxisScrubber(QWidget):
         self._outer.addWidget(self._status)
         self._outer.addStretch(1)
 
+        QgsProject.instance().layerWillBeRemoved.connect(self._on_layer_removed)
         self.set_layer(None)
+
+    def _on_layer_removed(self, layer_id: str) -> None:
+        """Let go of the layer as it goes away, before a timer or a task reaches for it.
+
+        A slider drag leaves a debounce timer running, and a read leaves a callback
+        queued: either arriving after the layer is deleted would raise from inside a
+        Qt slot, which aborts QGIS instead of showing a traceback.
+        """
+        layer = self._layer
+        if layer is not None and (sip.isdeleted(layer) or layer.id() == layer_id):
+            self.set_layer(None)
 
     # ---------------------------------------------------------------- targeting
     def layer(self) -> QgsRasterLayer | None:
@@ -874,6 +887,8 @@ class AxisScrubber(QWidget):
         decoded-window cache both stay valid across an index change, and throwing
         them away is what would make scrubbing slow.
         """
+        if self._layer is not None and sip.isdeleted(self._layer):
+            self.set_layer(None)  # removed with no signal to tell us: do not touch it
         if self._loading or not self._rows or self._provider is None:
             return
         indices = {row.axis.name: row.index() for row in self._rows}
@@ -1059,6 +1074,8 @@ class DatacubeDock(QgsDockWidget):
         """
         self._scrubber.flush()
         self._versions.teardown()
+        with contextlib.suppress(TypeError, RuntimeError):
+            QgsProject.instance().layerWillBeRemoved.disconnect(self._scrubber._on_layer_removed)
         # never connected, or already torn down
         with contextlib.suppress(TypeError, RuntimeError):
             self._iface.currentLayerChanged.disconnect(self._on_current_layer_changed)
