@@ -117,9 +117,9 @@ def _validate_bands(
         out.append(Issue("error", "bands", "Select at least one band."))
         return out
 
-    everywhere = set(dataset.variable_names)
+    unique = tuple(dict.fromkeys(bands))
     anywhere = set(dataset.all_variable_names)
-    missing = [b for b in bands if b not in anywhere]
+    missing = [b for b in unique if b not in anywhere]
     if missing:
         out.append(
             Issue(
@@ -130,23 +130,45 @@ def _validate_bands(
             )
         )
 
-    partial = [b for b in bands if b in anywhere and b not in everywhere]
-    if partial:
-        out.append(
-            Issue(
-                "error",
-                "bands",
-                f"{', '.join(partial)} exist(s) only at some pyramid levels, "
-                "so it cannot be rendered across zoom levels.",
-                hint="Pick a different band, or set the level strategy to a level that has it.",
+    present = [b for b in unique if b in anywhere]
+    narrowed: DatasetInfo | None = None
+    # A composite needs at least one shared level; warn when mixing resolutions
+    # drops a band's finest level so the user knows which base level it will use.
+    if combine and len(present) > 1:
+        try:
+            narrowed = dataset.for_variables(present)
+        except ValueError as exc:
+            out.append(
+                Issue(
+                    "error",
+                    "bands",
+                    str(exc),
+                    hint=(
+                        "Tick 'One layer per variable': each band then loads over the "
+                        "pyramid levels that have it."
+                    ),
+                )
             )
-        )
+        else:
+            if any(dataset.levels_with_variable(b)[0].name != narrowed.base.name for b in present):
+                out.append(
+                    Issue(
+                        "warning",
+                        "bands",
+                        f"Bands have different native resolutions; the composite will use "
+                        f"level {narrowed.base.name} as its finest level.",
+                        hint=(
+                            "Tick 'One layer per variable' to keep each band at its own resolution."
+                        ),
+                    )
+                )
 
     # Only a composite can have a dtype problem. Once each variable is its own
     # layer they are stretched separately by definition, and warning about it would
     # be noise on the common load.
     if combine:
-        dtypes = {dataset.base.variables[b].dtype for b in bands if b in dataset.base.variables}
+        info_source = narrowed if narrowed is not None else dataset
+        dtypes = {info.dtype for b in present if (info := info_source.variable_info(b)) is not None}
         if len(dtypes) > 1:
             out.append(
                 Issue(
@@ -156,12 +178,12 @@ def _validate_bands(
                     "QGIS will stretch each one independently.",
                 )
             )
-        if len(bands) > 3:
+        if len(unique) > 3:
             out.append(
                 Issue(
                     "warning",
                     "bands",
-                    f"{len(bands)} bands in one layer; QGIS paints only the first three as R/G/B.",
+                    f"{len(unique)} bands in one layer; QGIS paints only the first three as R/G/B.",
                     hint="Untick 'One layer per variable' only for a true colour composite.",
                 )
             )
@@ -263,7 +285,38 @@ def _validate_indices(dataset: DatasetInfo, uri: LayerUri) -> list[Issue]:
     return out
 
 
-def _validate_levels(dataset: DatasetInfo, uri: LayerUri) -> list[Issue]:
+def _layer_datasets(
+    dataset: DatasetInfo, bands: Sequence[str], combine: bool
+) -> tuple[DatasetInfo, ...]:
+    """The dataset each layer this selection makes will be built on.
+
+    One dataset per variable when the selection becomes one layer each, one for the
+    composite otherwise. Unknown or incompatible selections are skipped individually
+    (``_validate_bands`` already reports them); when nothing resolves, the full
+    dataset comes back so dataset-level checks still run.
+    """
+    unique = tuple(dict.fromkeys(bands))
+    if not unique:
+        return (dataset,)
+    groups = (unique,) if (combine or len(unique) == 1) else tuple((name,) for name in unique)
+    layers: list[DatasetInfo] = []
+    for group in groups:
+        try:
+            layers.append(dataset.for_variables(group))
+        except ValueError:
+            continue
+    return tuple(layers) or (dataset,)
+
+
+def _validate_levels(
+    layers: Sequence[DatasetInfo], uri: LayerUri, dataset: DatasetInfo
+) -> list[Issue]:
+    """Level rules, judged on the dataset each layer will actually be built on.
+
+    ``layers`` are those datasets (see :func:`_layer_datasets`); ``dataset`` is the
+    whole one, which knows the level names of the store even when a band's own
+    pyramid is shorter.
+    """
     out: list[Issue] = []
     if uri.level_strategy not in LEVEL_STRATEGIES:
         out.append(
@@ -277,7 +330,7 @@ def _validate_levels(dataset: DatasetInfo, uri: LayerUri) -> list[Issue]:
     if uri.level_strategy == "manual":
         if not uri.level_name:
             out.append(Issue("error", "levels", "Manual level strategy needs a level."))
-        elif dataset.level_by_name(uri.level_name) is None:
+        elif (level := dataset.level_by_name(uri.level_name)) is None:
             out.append(
                 Issue(
                     "error",
@@ -287,13 +340,33 @@ def _validate_levels(dataset: DatasetInfo, uri: LayerUri) -> list[Issue]:
                 )
             )
         else:
-            out.append(
-                Issue(
-                    "warning",
-                    "levels",
-                    f"Level {uri.level_name} is pinned, so zooming will not fetch more detail.",
+            # A level can exist in the store yet lack some of the selected bands.
+            anywhere = set(dataset.all_variable_names)
+            missing = [
+                name
+                for name in dict.fromkeys(uri.bands)
+                if name in anywhere and name not in level.variables
+            ]
+            if missing:
+                out.append(
+                    Issue(
+                        "error",
+                        "levels",
+                        f"Level {uri.level_name!r} has no {', '.join(missing)}.",
+                        hint=(
+                            "Pick a level every selected band has, or switch the pyramid "
+                            "strategy to 'auto'."
+                        ),
+                    )
                 )
-            )
+            else:
+                out.append(
+                    Issue(
+                        "warning",
+                        "levels",
+                        f"Level {uri.level_name} is pinned, so zooming will not fetch more detail.",
+                    )
+                )
     elif uri.level_strategy == "coarsest":
         out.append(
             Issue(
@@ -302,7 +375,7 @@ def _validate_levels(dataset: DatasetInfo, uri: LayerUri) -> list[Issue]:
                 "Only the coarsest level will be read; the layer will stay blurry when zoomed in.",
             )
         )
-    elif uri.level_strategy == "base" and dataset.is_multiscale:
+    elif uri.level_strategy == "base" and any(layer.is_multiscale for layer in layers):
         out.append(
             Issue(
                 "warning",
@@ -311,13 +384,21 @@ def _validate_levels(dataset: DatasetInfo, uri: LayerUri) -> list[Issue]:
             )
         )
 
-    if not dataset.is_multiscale and dataset.base.pixel_count > _HUGE_SINGLE_LEVEL_PIXELS:
+    huge = next(
+        (
+            layer
+            for layer in layers
+            if not layer.is_multiscale and layer.base.pixel_count > _HUGE_SINGLE_LEVEL_PIXELS
+        ),
+        None,
+    )
+    if huge is not None:
         out.append(
             Issue(
                 "warning",
                 "levels",
-                f"{dataset.path!r} has no pyramid and is "
-                f"{dataset.base.width}x{dataset.base.height}; zoomed-out rendering will be slow.",
+                f"{huge.path!r} has no pyramid and is "
+                f"{huge.base.width}x{huge.base.height}; zoomed-out rendering will be slow.",
                 hint="The reader caps how much it decimates on the fly, so detail will be dropped.",
             )
         )
@@ -329,7 +410,10 @@ def validate(store: StoreInfo, uri: LayerUri, combine: bool = True) -> list[Issu
 
     ``combine`` says whether the selected variables are destined for one multi-band
     layer or for one layer each (see :func:`datacube_viewer.layeruri.per_variable`).
-    It only affects warnings that are specific to compositing.
+    A composite is narrowed to the pyramid levels shared by all its bands (refused
+    only when no level carries all of them, and warned when mixing resolutions drops
+    a band's finest level); separate layers each get every level carrying their own
+    band. ``combine`` also gates the warnings specific to compositing.
     """
     issues: list[Issue] = []
 
@@ -374,7 +458,7 @@ def validate(store: StoreInfo, uri: LayerUri, combine: bool = True) -> list[Issu
     issues += _validate_subset(dataset, uri)
     issues += _validate_extent(dataset, uri)
     issues += _validate_indices(dataset, uri)
-    issues += _validate_levels(dataset, uri)
+    issues += _validate_levels(_layer_datasets(dataset, uri.bands, combine), uri, dataset)
 
     if uri.pin_snapshot and not uri.snapshot_id:
         issues.append(Issue("error", "ref", "Snapshot is pinned but no snapshot ID is set."))

@@ -68,6 +68,23 @@ them, and the colour range fitted to the whole cube is fitted to them (see
 [Colour range](colour-range.md)). The subset is saved with the layer, in its source
 (`subset=time=12..23,sensor=0;2`).
 
+## Variables not present at every level
+
+A variable does not have to exist at every level of a multiscale pyramid. When some
+do not, the dialog's list of variables shows which levels have each one, either as a
+column per level or as one column of dots (**Settings → Options → Datacube Viewer →
+Pyramid levels**). A click on a column header sorts by it, a second click reverses it
+and a third returns to the channel order; sorting never changes which variable is R,
+G or B. Variables that begin at a coarser level can be selected like any other: when loaded on their own (or with **One layer per
+variable** ticked), each layer uses the pyramid levels that carry it, starting at
+its own finest level.
+
+A multi-band layer uses the pyramid levels shared by all selected variables, so
+with **auto** pyramid selection it starts at the finest level they have in common
+(for example, combining a 10 m band and a 20 m band loads from the 20 m level
+downwards, with a warning in the dialog). Only combinations that share no pyramid
+level at all are rejected.
+
 ## Cropping to an extent
 
 Under **Dataset** in the dialog, tick **Crop to extent** to load only part of the

@@ -532,6 +532,41 @@ class DatasetInfo:
                 seen.setdefault(name, None)
         return tuple(seen)
 
+    def levels_with_variable(self, name: str) -> tuple[LevelInfo, ...]:
+        """Every level that carries ``name``, finest first; empty when none does."""
+        return tuple(level for level in self.levels if name in level.variables)
+
+    def variable_info(self, name: str) -> VariableInfo | None:
+        """Metadata for ``name`` at its finest level, or None when absent everywhere."""
+        levels = self.levels_with_variable(name)
+        return levels[0].variables[name] if levels else None
+
+    def for_variables(self, names: Sequence[str]) -> DatasetInfo:
+        """This dataset narrowed to the pyramid levels carrying all of ``names``.
+
+        ``self.levels`` is finest-first, so the returned dataset's base level is the
+        highest-resolution pyramid level shared by every variable in ``names``.
+        Returns ``self`` unchanged when every level already carries ``names``, and
+        raises ``ValueError`` when any name is absent everywhere or no level carries
+        all of them together.
+        """
+        wanted = tuple(dict.fromkeys(names))
+        if not wanted:
+            return self
+        missing = [name for name in wanted if not self.levels_with_variable(name)]
+        if missing:
+            raise ValueError(f"No pyramid level of {self.path!r} has {', '.join(missing)}.")
+        levels = tuple(lv for lv in self.levels if all(name in lv.variables for name in wanted))
+        if not levels:
+            detail = ", ".join(
+                f"{name} ({'/'.join(lv.name for lv in self.levels_with_variable(name))})"
+                for name in wanted
+            )
+            raise ValueError(
+                f"No pyramid level of {self.path!r} has all of {', '.join(wanted)}: {detail}."
+            )
+        return self if len(levels) == len(self.levels) else replace(self, levels=levels)
+
     @property
     def is_multiscale(self) -> bool:
         return len(self.levels) > 1
